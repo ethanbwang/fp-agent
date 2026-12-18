@@ -1,20 +1,29 @@
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
+import hmac
 import json
 import logging
 import os
 import random
-from socketserver import ThreadingMixIn
+import re
+import secrets
 import string
 import threading
-from typing import Any
+import time
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from typing import Any
+
+from dotenv import load_dotenv
 
 from util import db_pool
 from util.experiment_times import ExperimentTime
 from util.improper_requests import ImproperRequest
 from util.requests import Request
 from util.task_completion import TaskCompletion
+
+load_dotenv()
 
 # Heroku serves the website at the port number specified in the environment
 # variable $PORT
@@ -24,18 +33,64 @@ if "PORT" not in os.environ:
 
 port = os.environ["PORT"]
 
+# [TODO] Replace with the real parent domain. This server must be served from
+# this domain or a subdomain of it, or browsers will reject the cookies.
+SITE_DOMAIN = "agentic-ai-news.com"
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+SESSION_MAX_AGE = 2 * 60 * 60  # seconds
+SESSION_COOKIE_PREFIX = "s_t_"
+SESSION_ID_COOKIE_PREFIX = "sid_"
+SESSION_SIGNATURE_PATTERN = re.compile(
+    rf"({SESSION_COOKIE_PREFIX}[^=;\s]+=[^;\s]*\.)[0-9a-f]{{64}}"
+)
+
+
+def load_version_names(versions_file: str = "versions.txt") -> frozenset[str]:
+    with open(versions_file) as f:
+        return frozenset(f.read().splitlines())
+
+
+def load_site_names(sites_file: str = "sites.txt") -> frozenset[str]:
+    """Returns the allowed website subdomains, or an empty set if no file."""
+    try:
+        with open(sites_file) as f:
+            return frozenset(line.strip() for line in f if line.strip())
+    except FileNotFoundError:
+        return frozenset()
+
+
+def create_session_token(version: str, site: str, session_id: str) -> str:
+    """Returns a signed token: version.site.expiry.session_id.signature"""
+    expiry = int(time.time()) + SESSION_MAX_AGE
+    message = f"{version}.{site}.{expiry}.{session_id}"
+    signature = hmac.new(
+        SESSION_SECRET.encode(), message.encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{message}.{signature}"
+
+
+def redact_session_signatures(text: str) -> str:
+    """Removes session token signatures but keeps the rest, including the ID."""
+    return SESSION_SIGNATURE_PATTERN.sub(r"\1[REDACTED]", text)
+
 
 class HoneySiteRequestHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args: Any):
-        self.static_sites_path = "static_sites"
-        self.news_site_path = "honey_site"
-        self.not_found_file = "404.html"
-        self.index_file = "index.html"
-        self.versions_file = "versions.txt"
-        self.robots_txt_file = "robots.txt"
-        self.version_name_size = 10
-        self.version_names = self.load_version_names()
-        self.valid_endpoints = [
+    # A new handler instance is created for every request, so shared config
+    # lives on the class and is only built once per process.
+    static_sites_path = "static_sites"
+    news_site_path = "honey_site"
+    not_found_file = "404.html"
+    index_file = "index.html"
+    robots_txt_file = "robots.txt"
+    # Served without a version so they can be injected into other sites
+    unversioned_scripts = frozenset(
+        ["/js/script.js", "/js/flib.js", "/js/creep.min.js"]
+    )
+    version_name_size = 10
+    version_names = load_version_names()
+    site_names = load_site_names()
+    valid_endpoints = frozenset(
+        [
             "/fingerprint",
             "/fp",
             "/mouse_movement",
@@ -45,31 +100,68 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             "/complete",
             "/complete_update",
         ]
-        self.init_mime_type_map()
-        self.ongoing_experiments: dict[str, int] = {}
-        self.exp_ids: dict[str, int] = {}
-        BaseHTTPRequestHandler.__init__(self, *args)
+    )
+    mime_type_map = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".html": "text/html",
+        ".css": "text/css",
+        ".js": "text/javascript",
+        ".txt": "text/plain",
+    }
 
-    def init_mime_type_map(self) -> None:
-        self.mime_type_map = {}
-        self.mime_type_map[".jpg"] = "image/jpeg"
-        self.mime_type_map[".jpeg"] = "image/jpeg"
-        self.mime_type_map[".png"] = "image/png"
-        self.mime_type_map[".html"] = "text/html"
-        self.mime_type_map[".css"] = "text/css"
-        self.mime_type_map[".js"] = "text/javascript"
-        self.mime_type_map[".txt"] = "text/plain"
+    # HTTP/1.1 enables keep-alive, so browsers can reuse one connection for a
+    # page and all its assets. This requires every response to carry an
+    # accurate Content-Length so the client knows where each response ends.
+    protocol_version = "HTTP/1.1"
+    # Seconds an idle (or stalled) connection may hold its thread before being
+    # closed. Without this, idle keep-alive connections would pin threads.
+    timeout = 15
 
-    def load_version_names(self) -> list[str]:
-        with open(self.versions_file) as f:
-            version_names = f.read().splitlines()
-        return version_names
+    def send_close_header_if_closing(self) -> None:
+        """Tells the client not to reuse a connection we're about to close."""
+        if self.close_connection:
+            self.send_header("Connection", "close")
 
-    def send_content_headers(self, content_type: str) -> None:
-        self.send_response(200)
+    def send_content(
+        self, content_type: str, content: bytes, status_code: int = 200
+    ) -> None:
+        """Sends a response with the given body and its Content-Length."""
+        self.send_response(status_code)
         self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_close_header_if_closing()
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_site_redirect(self, version: str, site: str, session_id: str) -> None:
+        """Sets the session cookies and redirects to the site's container."""
+        attributes = (
+            f"Domain={SITE_DOMAIN}; Path=/; Max-Age={SESSION_MAX_AGE}; "
+            "Secure; SameSite=Lax"
+        )
+        token = create_session_token(version, site, session_id)
+
+        self.send_response(302)
+        self.send_header("Location", f"https://{site}.{SITE_DOMAIN}/")
+        self.send_header("Set-Cookie", f"website_version={version}; {attributes}")
+        self.send_header(
+            "Set-Cookie",
+            f"{SESSION_COOKIE_PREFIX}{site}={token}; {attributes}; HttpOnly",
+        )
+        # Not HttpOnly: the injected script reads this to include the session ID
+        # in request bodies. It is unsigned, so don't use it for authentication.
+        self.send_header(
+            "Set-Cookie",
+            f"{SESSION_ID_COOKIE_PREFIX}{site}={session_id}; {attributes}",
+        )
+        # Every visit must reach this server to get a new session ID
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.send_close_header_if_closing()
         self.end_headers()
 
     def read_file(self, file_path: str, binary: bool = False) -> bytes | str:
@@ -83,24 +175,32 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
     def fetch_robots_txt(self) -> str:
         return self.read_file(self.robots_txt_file)
 
-    def fetch_image_content(self, path: str, request_version: str) -> bytes | None:
+    def fetch_image_content(
+        self, path: str, request_version: str
+    ) -> tuple[str, bytes] | None:
+        """Returns (content_type, content) for a valid image path, else None."""
         if self.is_valid_request_version(request_version):
             path = path.replace("/" + request_version, "")
 
-            if path.endswith(".jpg") or path.endswith(".jpeg") or path.endswith(".png"):
+            if path.endswith((".jpg", ".jpeg", ".png")):
                 image_file = os.path.join(
                     self.static_sites_path, self.news_site_path, path[1:]
                 )
 
                 if os.path.exists(image_file):
                     _, image_extension = os.path.splitext(image_file)
-                    self.send_content_headers(self.mime_type_map[image_extension])
-                    return self.read_file(image_file, binary=True)
+                    return (
+                        self.mime_type_map[image_extension],
+                        self.read_file(image_file, binary=True),
+                    )
 
-    def fetch_static_content(self, path: str, request_version: str) -> tuple[str, bool]:
+    def fetch_static_content(
+        self, path: str, request_version: str
+    ) -> tuple[str, str, bool]:
         """
         Fetches static content from the static sites path.
-        Returns a tuple containing the content and a boolean indicating if the request is valid.
+        Returns a tuple containing the content type, the content and a boolean
+        indicating if the request is valid.
         """
         is_valid_request = False
 
@@ -125,14 +225,11 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
 
             if os.path.exists(resource_file) and os.path.isfile(resource_file):
                 is_valid_request = True
-                if path.endswith(".html"):
-                    self.send_content_headers(self.mime_type_map[resource_extension])
-
-                    html_content = self.read_file(resource_file)
-                    return html_content, is_valid_request
-
-                self.send_content_headers(self.mime_type_map[resource_extension])
-                return self.read_file(resource_file), is_valid_request
+                return (
+                    self.mime_type_map[resource_extension],
+                    self.read_file(resource_file),
+                    is_valid_request,
+                )
 
             # Serve index.html for all subpages
             if (
@@ -163,17 +260,14 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
                 resource_file = os.path.join(
                     self.static_sites_path, self.news_site_path, self.index_file
                 )
-                if path.endswith(".html"):
-                    self.send_content_headers(self.mime_type_map[resource_extension])
+                return (
+                    self.mime_type_map[resource_extension],
+                    self.read_file(resource_file),
+                    is_valid_request,
+                )
 
-                    html_content = self.read_file(resource_file)
-                    return html_content, is_valid_request
-
-                self.send_content_headers(self.mime_type_map[resource_extension])
-                return self.read_file(resource_file), is_valid_request
-
-        self.send_content_headers(self.mime_type_map[".html"])
         return (
+            self.mime_type_map[".html"],
             self.read_file(os.path.join(self.static_sites_path, self.not_found_file)),
             is_valid_request,
         )
@@ -186,10 +280,20 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         req_body: str,
         website_version: str,
     ) -> int | None:
-        improper_request = ImproperRequest()
-        return improper_request.log_improper_request(
-            path, req_type, req_headers, req_body, website_version
-        )
+        # Best-effort: this is often called from error paths (including DB
+        # failures), so it must never raise and prevent a response being sent.
+        try:
+            improper_request = ImproperRequest()
+            return improper_request.log_improper_request(
+                path,
+                req_type,
+                redact_session_signatures(req_headers),
+                req_body,
+                website_version,
+            )
+        except Exception:
+            logging.exception(f"Failed to log improper {req_type} request to {path}")
+            return None
 
     def log_request_helper(
         self,
@@ -204,7 +308,7 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         return request.log_request(
             path,
             req_type,
-            req_headers,
+            redact_session_signatures(req_headers),
             req_body,
             website_version,
             anonymize=anonymize,
@@ -252,6 +356,9 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "*")
         self.send_header("Access-Control-Allow-Headers", "*")
+        # Cache preflights so requests sent as a page closes don't wait on one
+        self.send_header("Access-Control-Max-Age", "7200")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def generate_random_string(self) -> str:
@@ -275,6 +382,9 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
 
         # Read request body once at the beginning
         body_data = b""
+        if "Transfer-Encoding" in self.headers:
+            # Body length unknown; don't reuse this connection (see below)
+            self.close_connection = True
         if "Content-Length" in self.headers:
             try:
                 content_length = int(self.headers["Content-Length"])
@@ -282,6 +392,8 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, OSError) as e:
                 logging.error(f"Error reading request body: {e}")
                 body_data = b""
+                # Unread body bytes would otherwise be parsed as the next request
+                self.close_connection = True
 
         if (
             self.is_valid_request_version(website_version)
@@ -346,7 +458,8 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
                 #         website_version,
                 #     )
                 response_body = "Success"
-            except:
+            except Exception:
+                logging.exception(f"Error handling POST {self.path}")
                 self.log_improper_request_helper(
                     str(self.path),
                     "POST",
@@ -374,7 +487,7 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
                 "Invalid post request to endpoint "
                 + self.path
                 + " with headers "
-                + str(self.headers)
+                + redact_session_signatures(str(self.headers))
                 + " and data "
                 + body_data.decode("utf-8", errors="ignore")
             )
@@ -388,12 +501,12 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         if endpoint in ["/start", "/end"]:
             self.send_header("X-Exp-Id", exp_id)
 
-        if len(response_body) > 0:
-            response_body = response_body.encode()
-            self.send_header("Content-Length", str(len(response_body)))
+        response_bytes = response_body.encode()
+        self.send_header("Content-Length", str(len(response_bytes)))
+        self.send_close_header_if_closing()
 
         self.end_headers()
-        self.wfile.write(response_body)
+        self.wfile.write(response_bytes)
 
     def do_HEAD(self) -> None:
         if len(self.path) > self.version_name_size + 1:
@@ -405,17 +518,38 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             str(self.path), "HEAD", str(self.headers), "", website_version
         )
         content = self.fetch_robots_txt()
-        self.send_content_headers(self.mime_type_map[".txt"])
-        self.wfile.write(bytes(content, encoding="utf8"))
+        # The robots.txt body is still written (as before), but clients don't
+        # expect a body after HEAD, so the connection can't be reused.
+        self.close_connection = True
+        self.send_content(self.mime_type_map[".txt"], bytes(content, encoding="utf8"))
 
     def do_GET(self) -> None:
-        if len(self.path) == self.version_name_size + 1:
+        # "/js/flib.js" happens to be the same length as "/<version>"
+        if (
+            len(self.path) == self.version_name_size + 1
+            and self.path not in self.unversioned_scripts
+        ):
             self.path = self.path + "/"
         if "?" in self.path:
             components = self.path.split("?")
             self.path = components[0]
             if len(components) > 1:
                 params = urllib.parse.parse_qs(components[1])
+
+        if self.path in self.unversioned_scripts:
+            try:
+                self.log_request_helper(
+                    str(self.path), "GET", str(self.headers), "", ""
+                )
+            except Exception:
+                logging.exception(f"Failed to log GET request to {self.path}")
+            script_file = os.path.join(
+                self.static_sites_path, self.news_site_path, self.path[1:]
+            )
+            self.send_content(
+                self.mime_type_map[".js"], self.read_file(script_file, binary=True)
+            )
+            return
 
         # If we need a variable request_version size in the future, can split by /
         # and take the segment at index 1
@@ -432,26 +566,59 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             self.send_response(301)
             self.send_header("Location", redirect_url)
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
-        content = self.fetch_image_content(self.path, request_version[1:])
+        # Entry route: /<version>/<site>
+        site = self.path[self.version_name_size + 2 :]
+        if (
+            self.is_valid_request_version(website_version)
+            and self.path == f"/{website_version}/{site}"
+            and site in self.site_names
+        ):
+            session_id = secrets.token_hex(16)
+            # The browser only sends the new cookie on later requests, so log
+            # the session ID here to link this visit to them.
+            try:
+                self.log_request_helper(
+                    str(self.path),
+                    "GET",
+                    str(self.headers),
+                    json.dumps({"sid": session_id}),
+                    website_version,
+                )
+            except Exception:
+                logging.exception(f"Failed to log GET request to {self.path}")
+            self.send_site_redirect(website_version, site, session_id)
+            return
 
-        if content:
-            self.wfile.write(content)
+        image = self.fetch_image_content(self.path, request_version[1:])
+
+        if image and image[1]:
+            self.send_content(*image)
         else:
-            content, is_valid_request = self.fetch_static_content(
+            content_type, content, is_valid_request = self.fetch_static_content(
                 self.path, website_version
             )
             if is_valid_request:
-                self.log_request_helper(
-                    str(self.path), "GET", str(self.headers), "", website_version
-                )
+                # Logging is best-effort; a failure must not prevent the
+                # response from being sent.
+                try:
+                    self.log_request_helper(
+                        str(self.path), "GET", str(self.headers), "", website_version
+                    )
+                except Exception:
+                    logging.exception(f"Failed to log GET request to {self.path}")
             else:
                 self.log_improper_request_helper(
                     str(self.path), "GET", str(self.headers), "", website_version
                 )
-            self.wfile.write(bytes(content, encoding="utf8"))
+            self.send_content(
+                content_type,
+                bytes(content, encoding="utf8"),
+                200 if is_valid_request else 404,
+            )
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
@@ -472,7 +639,12 @@ if __name__ == "__main__":
 
     logging.basicConfig(level=logging.INFO)
 
-    db_pool.init_pool(minconn=1, maxconn=10)
+    if not HoneySiteRequestHandler.site_names:
+        logging.warning("No sites in sites.txt; /<version>/<site> is disabled")
+    elif not SESSION_SECRET:
+        raise SystemExit("SESSION_SECRET must be set in .env to sign session tokens")
+
+    db_pool.init_pool(minconn=1, maxconn=30)
 
     server = ThreadedHTTPServer(("", int(port)), HoneySiteRequestHandler)
     logging.info("Server running on port " + str(port))

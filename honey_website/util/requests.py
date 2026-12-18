@@ -1,10 +1,14 @@
-import asyncio
 import hashlib
 import json
 
 from geoip2.database import Reader
 
 from util.db_pool import db_transaction
+
+# Opened once per process and shared across threads (lookups are read-only).
+# Update these paths to the actual paths of the GeoLite2-City.mmdb and GeoLite2-ASN.mmdb files
+CITY_DB = Reader("util/GeoLite2-City.mmdb")
+ASN_DB = Reader("util/GeoLite2-ASN.mmdb")
 
 
 class Request:
@@ -18,20 +22,12 @@ class Request:
         self.UNKNOWN_STR = "unknown"
         self.log_request_query = "INSERT INTO public.requests (endpoint, req_type, req_headers, req_body, website_version, req_ts) VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP(5)) RETURNING req_id"
 
-        # Update these paths to the actual paths of the GeoLite2-City.mmdb and GeoLite2-ASN.mmdb files
-        self.city_db = Reader("util/GeoLite2-City.mmdb")
-        self.asn_db = Reader("util/GeoLite2-ASN.mmdb")
-
-    def __del__(self):
-        self.city_db.close()
-        self.asn_db.close()
-
     def hash_ip(self, ip_val: str) -> str:
         """Returns the hash of an IP address."""
         hash_object = hashlib.sha256(ip_val.encode())
         return hash_object.hexdigest()
 
-    async def anonymize_ip(self, req_headers: str, anonymize: bool = False) -> str:
+    def anonymize_ip(self, req_headers: str, anonymize: bool = False) -> str:
         """
         Extracts the client IP address from req_headers and replaces it with
         its hash. Adds city and ASN headers if anonymize is False.
@@ -42,37 +38,36 @@ class Request:
             if self.IP_HEADER in header_key_val:
                 ip_idx = idx
                 ip_val = header_key_val.split(self.HEADER_DELIMITER)[1]
+
+                headers_list[ip_idx] = (
+                    self.IP_HEADER + self.HEADER_DELIMITER + self.hash_ip(ip_val)
+                )
+
+                if not anonymize:
+                    try:
+                        city_res = CITY_DB.city(ip_val)
+                        asn_res = ASN_DB.asn(ip_val)
+
+                        headers_list.insert(
+                            0,
+                            self.CITY_HEADER
+                            + self.HEADER_DELIMITER
+                            + json.dumps(city_res.to_dict()),
+                        )
+                        headers_list.insert(
+                            0,
+                            self.ASN_HEADER
+                            + self.HEADER_DELIMITER
+                            + json.dumps(asn_res.to_dict()),
+                        )
+                    except:
+                        headers_list.insert(
+                            0, self.CITY_HEADER + self.HEADER_DELIMITER + self.UNKNOWN_STR
+                        )
+                        headers_list.insert(
+                            0, self.ASN_HEADER + self.HEADER_DELIMITER + self.UNKNOWN_STR
+                        )
                 break
-
-        headers_list[ip_idx] = (
-            self.IP_HEADER + self.HEADER_DELIMITER + self.hash_ip(ip_val)
-        )
-
-        if not anonymize:
-            try:
-                city_res = self.city_db.city(ip_val)
-                asn_res = self.asn_db.asn(ip_val)
-
-                headers_list.insert(
-                    0,
-                    self.CITY_HEADER
-                    + self.HEADER_DELIMITER
-                    + json.dumps(city_res.to_dict()),
-                )
-                headers_list.insert(
-                    0,
-                    self.ASN_HEADER
-                    + self.HEADER_DELIMITER
-                    + json.dumps(asn_res.to_dict()),
-                )
-
-            except:
-                headers_list.insert(
-                    0, self.CITY_HEADER + self.HEADER_DELIMITER + self.UNKNOWN_STR
-                )
-                headers_list.insert(
-                    0, self.ASN_HEADER + self.HEADER_DELIMITER + self.UNKNOWN_STR
-                )
 
         return "\n".join(headers_list)
 
@@ -100,7 +95,7 @@ class Request:
         Returns:
             (int | None): Request ID
         """
-        req_headers = asyncio.run(self.anonymize_ip(req_headers, anonymize))
+        req_headers = self.anonymize_ip(req_headers, anonymize)
 
         with db_transaction() as conn:
             cur = conn.cursor()
