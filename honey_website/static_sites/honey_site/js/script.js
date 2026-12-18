@@ -1,20 +1,35 @@
-// import { additionalCreep } from "/js/creep.min.js";
 // A bit of naming confusion here:
 // - visitorId cookie is a generated session ID.
 // - visitId cookie is a visit ID that is unique for each visit.
-// - visitorId variable is the fingerprintJS hash. If any response payload
-//   contains the visitorId, it is the fingerprintJS hash.
+// - visitorId variable is the fingerprintJS hash (same in response payloads).
 var cookieName = "visitorId";
 var visitIDCookieName = "visitId";
 var fingerprintCookieName = "visitorFingerprint";
 var visitorId = null;
 var eventFrames = [];
+// [TODO] set this to the private website version locally (don't push to GitHub)
 export const countWebsiteVersion = "XXXXXXXXXX";
 
 const EVENT_FRAMES_LIMIT = 500;
-// "/<ver>", not "<ver>"
-const VERSION_PREFIX = "/" + (location.pathname.split("/")[1] || "");
-const PRIVACY = false;
+// Base domain where script was loaded from
+// "https://<host>/<ver>" on honey site and "https://<host>" when injected
+const BASE_URL = new URL("..", import.meta.url).href.replace(/\/$/, "");
+// Cookies are read once so a page open past their expiry keeps its version/ID
+const VERSION_LENGTH = 10;
+const urlVersion = new URL(import.meta.url).pathname.split("/")[1];
+// The cookie takes priority over the version in the script's URL
+const WEBSITE_VERSION =
+    getCookie("website_version") || // Benchmark site takes priority
+    (urlVersion.length === VERSION_LENGTH ? urlVersion : null); // Our site
+// The server expects data at /<ver>/<endpoint>. Without a version, it stores
+// the request in improper_requests.
+const COLLECTION_URL =
+    new URL(BASE_URL).origin + (WEBSITE_VERSION ? "/" + WEBSITE_VERSION : "");
+// Unique per full page load. Not a cookie, since tabs would overwrite it.
+const PAGE_ID = generateUUID();
+// Set by the server's entry route; missing if the visitor didn't go through it
+const SID = getCookie("sid_" + location.hostname.split(".")[0]);
+const PRIVACY = WEBSITE_VERSION === countWebsiteVersion;
 const EVENT_HANDLERS = new Map([
     ["auxclick", recordPointerEvent],
     ["beforeinput", recordInputEvent],
@@ -206,15 +221,30 @@ const CAPTURE_EVENTS = ["scroll", "scrollend"];
 
 function sendViaXHR(endpoint, content_type, source, body_data) {
     const xmlhttp = new XMLHttpRequest();
-    xmlhttp.withCredentials = true;
     xmlhttp.open("POST", endpoint, true);
     xmlhttp.setRequestHeader("Content-Type", content_type);
     xmlhttp.setRequestHeader("X-Source", source);
     xmlhttp.send(body_data);
 }
 
+// Cookies aren't sent on cross-origin requests, so include ours in the body.
+// Only named cookies are read, as the site may have sensitive ones of its own.
+function getSessionData() {
+    return {
+        sid: SID,
+        page_id: PAGE_ID,
+        // Nested because the top-level visitorId is the fingerprintJS hash
+        cookies: {
+            website_version: WEBSITE_VERSION,
+            [cookieName]: getCookie(cookieName),
+            [visitIDCookieName]: getCookie(visitIDCookieName),
+            [fingerprintCookieName]: getCookie(fingerprintCookieName),
+        },
+    };
+}
+
 function sendData(d, endpoint) {
-    const body_data = JSON.stringify(d);
+    const body_data = JSON.stringify({ ...d, ...getSessionData() });
     const content_type = "application/json;charset=UTF-8";
 
     let source = "mouseMovements";
@@ -222,6 +252,8 @@ function sendData(d, endpoint) {
         source = "addedFP";
     } else if ("result" in d) {
         source = "result";
+    } else if ("fpProPlusResult" in d) {
+        source = "fpProPlusResult";
     } else if ("eventFrames" in d) {
         source = "eventFrames";
     } else if (endpoint === "/start") {
@@ -230,8 +262,11 @@ function sendData(d, endpoint) {
         source = "end";
     }
 
-    endpoint = VERSION_PREFIX + endpoint;
-    const keep_alive = source === "result" || source === "eventFrames";
+    endpoint = COLLECTION_URL + endpoint;
+    const keep_alive =
+        source === "result" ||
+        source === "eventFrames" ||
+        source === "fpProPlusResult";
 
     if (window.fetch) {
         // .catch for promise failures, outer try/catch for immediate fetch throws.
@@ -244,7 +279,8 @@ function sendData(d, endpoint) {
                     "X-Source": source,
                 },
                 keepalive: keep_alive,
-                credentials: "include",
+                // "include" would fail CORS when injected into other sites
+                credentials: "same-origin",
             }).catch(() => {
                 sendViaXHR(endpoint, content_type, source, body_data);
             });
@@ -453,7 +489,7 @@ function recordDragEvent(event) {
         event.movementX,
         event.movementY,
         ...(event.type === "dragenter" || event.type === "dragleave"
-            ? [getUniqueSelector(e.relatedTarget)]
+            ? [getUniqueSelector(event.relatedTarget)]
             : []),
         // dataTransfer is null on synthetic DragEvents
         event.dataTransfer?.dropEffect ?? null,
@@ -755,7 +791,7 @@ export async function redirectToCompletionPage(task) {
 }
 
 // Fingerprinting code
-const fpPromise = import(`${VERSION_PREFIX}/js/flib.js`).then((FingerprintJS) =>
+const fpPromise = import(`${BASE_URL}/js/flib.js`).then((FingerprintJS) =>
     FingerprintJS.load(),
 );
 
@@ -782,7 +818,7 @@ fpPromise
 
 // No creep.js or fingerprint pro plus with privacy flag on
 if (!PRIVACY) {
-    import(`${VERSION_PREFIX}/js/creep.min.js`)
+    import(`${BASE_URL}/js/creep.min.js`)
         .then(({ additionalCreep }) => additionalCreep())
         .then((addedFP) => {
             const fpObject = {
@@ -810,5 +846,12 @@ if (!PRIVACY) {
     // Get the visitor and event identifier when you need it.
     fpProPlusPromise
         .then((fp) => fp.get())
-        .then((result) => console.log(result.event_id, result.visitor_id));
+        .then((result) => {
+            const fpObject = {
+                sourcePage: window.location.href,
+                fpProPlusResult: result,
+            };
+            sendData(fpObject, "/fp");
+        })
+        .catch((e) => console.error("FP Pro failed:", e));
 }
