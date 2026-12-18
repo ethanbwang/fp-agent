@@ -10,7 +10,6 @@ import secrets
 import string
 import threading
 import time
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Any
@@ -137,8 +136,13 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
-    def send_site_redirect(self, version: str, site: str, session_id: str) -> None:
-        """Sets the session cookies and redirects to the site's container."""
+    def send_site_redirect(
+        self, version: str, site: str, session_id: str, target_path: str = "/"
+    ) -> None:
+        """
+        Sets the session cookies and redirects to target_path on the site's
+        container. target_path must start with "/".
+        """
         attributes = (
             f"Domain={SITE_DOMAIN}; Path=/; Max-Age={SESSION_MAX_AGE}; "
             "Secure; SameSite=Lax"
@@ -146,7 +150,7 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         token = create_session_token(version, site, session_id)
 
         self.send_response(302)
-        self.send_header("Location", f"https://{site}.{SITE_DOMAIN}/")
+        self.send_header("Location", f"https://{site}.{SITE_DOMAIN}{target_path}")
         self.send_header("Set-Cookie", f"website_version={version}; {attributes}")
         self.send_header(
             "Set-Cookie",
@@ -530,11 +534,9 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             and self.path not in self.unversioned_scripts
         ):
             self.path = self.path + "/"
-        if "?" in self.path:
-            components = self.path.split("?")
-            self.path = components[0]
-            if len(components) > 1:
-                params = urllib.parse.parse_qs(components[1])
+        # Keep the raw (still percent-encoded) query so the entry route can
+        # pass it through to the site's container
+        self.path, _, raw_query = self.path.partition("?")
 
         if self.path in self.unversioned_scripts:
             try:
@@ -559,6 +561,38 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         else:
             website_version = ""
 
+        # Entry route: /<version>/<site>[/<path>][?<query>]
+        # Checked before the trailing-slash redirect so directory paths on the
+        # site (e.g. /<version>/<site>/dir/) are passed through unchanged.
+        parts = self.path.split("/", 3)  # ["", version, site, rest]
+        if (
+            len(parts) >= 3
+            and self.is_valid_request_version(parts[1])
+            and parts[2] in self.site_names
+        ):
+            site = parts[2]
+            # Pass the path and query through still percent-encoded. The host
+            # is fixed and the target always starts with "/", so this can't
+            # redirect off the site, and encoded CR/LF can't inject headers.
+            target_path = "/" + (parts[3] if len(parts) == 4 else "")
+            if raw_query:
+                target_path += "?" + raw_query
+            session_id = secrets.token_hex(16)
+            # The browser only sends the new cookie on later requests, so log
+            # the session ID here to link this visit to them.
+            try:
+                self.log_request_helper(
+                    self.path + ("?" + raw_query if raw_query else ""),
+                    "GET",
+                    str(self.headers),
+                    json.dumps({"sid": session_id, "target": target_path}),
+                    parts[1],
+                )
+            except Exception:
+                logging.exception(f"Failed to log GET request to {self.path}")
+            self.send_site_redirect(parts[1], site, session_id, target_path)
+            return
+
         # Check if path ends with / and is not just the version or root
         if len(self.path) > self.version_name_size + 2 and self.path.endswith("/"):
             # Redirect to URL without trailing slash
@@ -568,29 +602,6 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Content-Length", "0")
             self.end_headers()
-            return
-
-        # Entry route: /<version>/<site>
-        site = self.path[self.version_name_size + 2 :]
-        if (
-            self.is_valid_request_version(website_version)
-            and self.path == f"/{website_version}/{site}"
-            and site in self.site_names
-        ):
-            session_id = secrets.token_hex(16)
-            # The browser only sends the new cookie on later requests, so log
-            # the session ID here to link this visit to them.
-            try:
-                self.log_request_helper(
-                    str(self.path),
-                    "GET",
-                    str(self.headers),
-                    json.dumps({"sid": session_id}),
-                    website_version,
-                )
-            except Exception:
-                logging.exception(f"Failed to log GET request to {self.path}")
-            self.send_site_redirect(website_version, site, session_id)
             return
 
         image = self.fetch_image_content(self.path, request_version[1:])
