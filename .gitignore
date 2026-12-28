@@ -226,3 +226,7 @@ videos/
 # Honey website versions
 versions.txt
 sites.txt
+
+# Databases
+GeoLite2-ASN.mmdb
+GeoLite2-City.mmdb

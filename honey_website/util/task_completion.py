@@ -1,5 +1,6 @@
-from util.db_pool import db_transaction
 from psycopg2 import sql
+
+from util.db_pool import db_transaction
 
 
 class TaskCompletion:

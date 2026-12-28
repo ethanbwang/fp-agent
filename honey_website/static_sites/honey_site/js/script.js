@@ -7,8 +7,8 @@ var visitIDCookieName = "visitId";
 var fingerprintCookieName = "visitorFingerprint";
 var visitorId = null;
 var eventFrames = [];
-// [TODO] set this to the private website version locally (don't push to GitHub)
-export const countWebsiteVersion = "XXXXXXXXXX";
+export const countWebsiteVersion = "__COUNT_WEBSITE_VERSION__";
+const testVersion = "__TEST_WEBSITE_VERSION__";
 
 const EVENT_FRAMES_LIMIT = 500;
 // Base domain where script was loaded from
@@ -674,7 +674,9 @@ function recordPageTransitionEvent(event) {
 
 // Record the page's time origin once so event timeStamps (relative to it) can
 // be aligned across pages
-eventFrames.push(["to", window.location.href, performance.timeOrigin]);
+if (WEBSITE_VERSION !== testVersion) {
+    eventFrames.push(["to", window.location.href, performance.timeOrigin]);
+}
 
 // crypto.randomUUID only exists in secure contexts (HTTPS/localhost);
 // getRandomValues works everywhere
@@ -720,75 +722,77 @@ document.cookie =
 // Attach window event listeners
 // Enable `capture: true` to record event during capture phase and avoid tricks
 // to stop event propagation.
-for (const eventType of WINDOW_EVENTS.keys()) {
-    if (EVENT_HANDLERS.has(eventType)) {
-        window.addEventListener(eventType, recorderWrapper, {
-            passive: true,
-            // capture: true
-        });
+if (WEBSITE_VERSION !== testVersion) {
+    for (const eventType of WINDOW_EVENTS.keys()) {
+        if (EVENT_HANDLERS.has(eventType)) {
+            window.addEventListener(eventType, recorderWrapper, {
+                passive: true,
+                // capture: true
+            });
+        }
     }
-}
 
-// Attach capture listeners for scroll events (captures scroll on any element)
-CAPTURE_EVENTS.forEach((eventType) => {
-    if (EVENT_HANDLERS.has(eventType)) {
-        window.addEventListener(eventType, recorderWrapper, {
-            passive: true,
-            capture: true,
-        });
-    }
-});
+    // Attach capture listeners for scroll events (captures scroll on any element)
+    CAPTURE_EVENTS.forEach((eventType) => {
+        if (EVENT_HANDLERS.has(eventType)) {
+            window.addEventListener(eventType, recorderWrapper, {
+                passive: true,
+                capture: true,
+            });
+        }
+    });
 
-// Selectionchange fires on document and doesn't bubble
-document.addEventListener("selectionchange", recorderWrapper, {
-    passive: true,
-});
+    // Selectionchange fires on document and doesn't bubble
+    document.addEventListener("selectionchange", recorderWrapper, {
+        passive: true,
+    });
 
-// Navigate fires on window.navigation instead of window
-window.navigation?.addEventListener("navigate", recorderWrapper);
+    // Navigate fires on window.navigation instead of window
+    window.navigation?.addEventListener("navigate", recorderWrapper);
 
-// Add event recording code on window load
-// Periodically flush event frames
-window.addEventListener("load", () => {
-    // Send event frames every 500ms
-    setInterval(() => {
+    // Add event recording code on window load
+    // Periodically flush event frames
+    window.addEventListener("load", () => {
+        // Send event frames every 500ms
+        setInterval(() => {
+            if (eventFrames.length > 0) {
+                flushEventFrames();
+            }
+        }, 500);
+    });
+
+    // Flush event frames when user navigates away
+    window.addEventListener("beforeunload", () => {
         if (eventFrames.length > 0) {
             flushEventFrames();
         }
-    }, 500);
-});
-
-// Flush event frames when user navigates away
-window.addEventListener("beforeunload", () => {
-    if (eventFrames.length > 0) {
-        flushEventFrames();
-    }
-});
-
-const websiteVersion = location.pathname.split("/")[1] || "";
-if (websiteVersion === countWebsiteVersion) {
-    if (!("forums" in localStorage)) {
-        localStorage.setItem("forums", 0);
-    }
-    if (!("flights" in localStorage)) {
-        localStorage.setItem("flights", 0);
-    }
-    if (!("sort" in localStorage)) {
-        localStorage.setItem("sort", 0);
-    }
-    if (!("shop" in localStorage)) {
-        localStorage.setItem("shop", 0);
-    }
+    });
 }
 
-export async function redirectToCompletionPage(task) {
-    const websiteVersion = location.pathname.split("/")[1] || "";
-    if (websiteVersion === countWebsiteVersion) {
-        await new Promise((res) => setTimeout(res, 500));
-        window.location.href =
-            "/" + websiteVersion + "/completion?task=" + task;
-    }
-}
+// const websiteVersion = location.pathname.split("/")[1] || "";
+// if (websiteVersion === countWebsiteVersion) {
+//     if (!("forums" in localStorage)) {
+//         localStorage.setItem("forums", 0);
+//     }
+//     if (!("flights" in localStorage)) {
+//         localStorage.setItem("flights", 0);
+//     }
+//     if (!("sort" in localStorage)) {
+//         localStorage.setItem("sort", 0);
+//     }
+//     if (!("shop" in localStorage)) {
+//         localStorage.setItem("shop", 0);
+//     }
+// }
+
+// export async function redirectToCompletionPage(task) {
+//     const websiteVersion = location.pathname.split("/")[1] || "";
+//     if (websiteVersion === countWebsiteVersion) {
+//         await new Promise((res) => setTimeout(res, 500));
+//         window.location.href =
+//             "/" + websiteVersion + "/completion?task=" + task;
+//     }
+// }
 
 // Fingerprinting code
 const fpPromise = import(`${BASE_URL}/js/flib.js`).then((FingerprintJS) =>

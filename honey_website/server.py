@@ -34,8 +34,10 @@ port = os.environ["PORT"]
 
 # [TODO] Replace with the real parent domain. This server must be served from
 # this domain or a subdomain of it, or browsers will reject the cookies.
-SITE_DOMAIN = "agentic-ai-news.com"
+SITE_DOMAIN = os.environ.get("SITE_DOMAIN")
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+COUNT_WEBSITE_VERSION = os.environ.get("COUNT_WEBSITE_VERSION", "")
+TEST_WEBSITE_VERSION = os.environ.get("TEST_WEBSITE_VERSION", "")
 SESSION_MAX_AGE = 2 * 60 * 60  # seconds
 SESSION_COOKIE_PREFIX = "s_t_"
 SESSION_ID_COOKIE_PREFIX = "sid_"
@@ -168,8 +170,13 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
         self.send_close_header_if_closing()
         self.end_headers()
 
-    def read_file(self, file_path: str, binary: bool = False) -> bytes | str:
-        with open(file_path, "rb" if binary else "r") as f:
+    def read_file(self, file_path: str) -> str:
+        with open(file_path, "r") as f:
+            content = f.read()
+        return content
+
+    def read_binary_file(self, file_path: str) ->bytes:
+        with open(file_path, "rb") as f:
             content = f.read()
         return content
 
@@ -195,8 +202,13 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
                     _, image_extension = os.path.splitext(image_file)
                     return (
                         self.mime_type_map[image_extension],
-                        self.read_file(image_file, binary=True),
+                        self.read_binary_file(image_file),
                     )
+
+    def read_script(self, file_path: str) -> str:
+        return self.read_file(file_path).replace(
+            "__COUNT_WEBSITE_VERSION__", COUNT_WEBSITE_VERSION
+        ).replace("__TEST_WEBSITE_VERSION__", TEST_WEBSITE_VERSION)
 
     def fetch_static_content(
         self, path: str, request_version: str
@@ -229,9 +241,10 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
 
             if os.path.exists(resource_file) and os.path.isfile(resource_file):
                 is_valid_request = True
+                content = self.read_script(resource_file) if resource_extension == ".js" else self.read_file(resource_file)
                 return (
                     self.mime_type_map[resource_extension],
-                    self.read_file(resource_file),
+                    content,
                     is_valid_request,
                 )
 
@@ -415,6 +428,9 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
                         if _header in self.headers:
                             del self.headers[_header]
 
+                if website_version == COUNT_WEBSITE_VERSION:
+                    anonymize = True
+
                 req_id = self.log_request_helper(
                     str(self.path),
                     "POST",
@@ -548,8 +564,9 @@ class HoneySiteRequestHandler(BaseHTTPRequestHandler):
             script_file = os.path.join(
                 self.static_sites_path, self.news_site_path, self.path[1:]
             )
+
             self.send_content(
-                self.mime_type_map[".js"], self.read_file(script_file, binary=True)
+                self.mime_type_map[".js"], self.read_script(script_file).encode("utf-8")
             )
             return
 
